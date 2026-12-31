@@ -1,6 +1,10 @@
 //! CEF host: one window showing WhatsApp Web, plus the policy around it.
 //! Everything except `post` runs on CEF's UI thread.
-use crate::{config, links, notify, tray, util};
+use crate::{
+    config,
+    geometry::{self, Area, Placement},
+    links, notify, tray, util, x11,
+};
 use cef::*;
 use std::{
     cell::{Cell, RefCell},
@@ -24,12 +28,22 @@ pub enum Cmd {
     Quit,
     TrayReady,
     TrayLost,
+    /// Note where the main window is.
+    Remember,
+    /// A call window (browser id) is on screen: finish setting it up.
+    CallWindowShown(c_int),
 }
 
 #[derive(Default)]
 struct Ui {
     window: RefCell<Option<Window>>,
     browser: RefCell<Option<Browser>>,
+    popups: RefCell<Vec<Window>>,
+    /// Size WhatsApp asked for, for the call window about to open.
+    popup_area: Cell<Option<Area>>,
+    open_browsers: Cell<u32>,
+    placement: Cell<Option<Placement>>,
+    remember_queued: Cell<bool>,
     quitting: Cell<bool>,
     last_crash: Cell<Option<Instant>>,
 }
@@ -61,6 +75,9 @@ fn start_minimized() -> bool {
 }
 
 fn handle(cmd: Cmd) {
+    if let Cmd::CallWindowShown(id) = cmd {
+        return finish_call_window(id);
+    }
     // Clone out of the cells first: CEF may call back into our handlers.
     let window = UI.with(|u| u.window.borrow().clone());
     let browser = UI.with(|u| u.browser.borrow().clone());
@@ -69,7 +86,7 @@ fn handle(cmd: Cmd) {
         Cmd::Show => show(&w),
         Cmd::Toggle => {
             if w.is_visible() != 0 && w.is_minimized() == 0 && tray::online() {
-                w.hide();
+                hide(&w);
             } else {
                 show(&w);
             }
@@ -81,9 +98,14 @@ fn handle(cmd: Cmd) {
         }
         Cmd::Quit => {
             UI.with(|u| u.quitting.set(true));
+            remember(&w);
             w.close();
         }
-        Cmd::TrayReady => {}
+        Cmd::TrayReady | Cmd::CallWindowShown(_) => {}
+        Cmd::Remember => {
+            UI.with(|u| u.remember_queued.set(false));
+            remember(&w);
+        }
         // Never leave a hidden window without a tray icon to bring it back.
         Cmd::TrayLost => {
             if w.is_visible() == 0 {
@@ -102,8 +124,78 @@ fn show(w: &Window) {
     w.activate();
 }
 
+fn hide(w: &Window) {
+    remember(w);
+    w.hide();
+}
+
+/// Save where the window is. While it is maximized, keep the size it goes back to.
+fn remember(w: &Window) {
+    if w.is_visible() == 0 || w.is_minimized() != 0 || w.is_fullscreen() != 0 {
+        return;
+    }
+    let maximized = w.is_maximized() != 0;
+    let old = UI.with(|u| u.placement.get());
+    let area = match old {
+        Some(p) if maximized => p.area,
+        _ => {
+            let Rect { x, y, width, height } = w.bounds_in_screen();
+            Area { x, y, width, height }
+        }
+    };
+    let new = Some(Placement { area, maximized });
+    if new != old {
+        UI.with(|u| u.placement.set(new));
+        if let Err(e) = geometry::save(Placement { area, maximized }) {
+            eprintln!("whatsapp: could not save the window position: {e}");
+        }
+    }
+}
+
+/// The saved placement, or the middle of the main screen.
+fn first_placement() -> Placement {
+    let work_area = |d: Option<cef::Display>| {
+        d.map(|d| d.work_area())
+            .map(|Rect { x, y, width, height }| Area { x, y, width, height })
+    };
+    match geometry::load() {
+        Some(p) => {
+            let Area { x, y, width, height } = p.area;
+            let screen = work_area(display_get_matching_bounds(
+                Some(&Rect { x, y, width, height }),
+                0,
+            ));
+            Placement {
+                area: screen.map_or(p.area, |s| geometry::reachable(p.area, s)),
+                ..p
+            }
+        }
+        None => {
+            let screen = work_area(display_get_primary()).unwrap_or(Area {
+                x: 0,
+                y: 0,
+                width: 1200,
+                height: 800,
+            });
+            Placement {
+                area: geometry::centered(screen),
+                maximized: false,
+            }
+        }
+    }
+}
+
 fn text(s: Option<&CefString>) -> String {
     s.map(|s| s.to_string()).unwrap_or_default()
+}
+
+/// The browser of a call window, as opposed to the main one.
+fn is_popup(browser: &Option<&mut Browser>) -> bool {
+    browser.as_ref().is_some_and(|b| b.is_popup() != 0)
+}
+
+fn window_of(browser: Option<&mut Browser>) -> Option<Window> {
+    browser_view_get_for_browser(browser).and_then(|v| v.window())
 }
 
 fn is_main(frame: Option<&mut Frame>) -> bool {
@@ -113,9 +205,10 @@ fn is_main(frame: Option<&mut Frame>) -> bool {
 // ------------------------------------------------------------ page handlers
 
 wrap_display_handler! {
-    struct Display;
+    struct PageDisplay;
     impl DisplayHandler {
-        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+        fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
+            if is_popup(&browser) { return; }
             let n = util::unread(&text(title));
             tray::set_unread(n);
             if let Some(w) = UI.with(|u| u.window.borrow().clone()) {
@@ -149,9 +242,9 @@ wrap_permission_handler! {
 wrap_load_handler! {
     struct Load;
     impl LoadHandler {
-        fn on_load_error(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, error_code: Errorcode, _error_text: Option<&CefString>, _failed_url: Option<&CefString>) {
+        fn on_load_error(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, error_code: Errorcode, _error_text: Option<&CefString>, _failed_url: Option<&CefString>) {
             // Typical at login, before the network is up. ERR_ABORTED is a cancelled load.
-            if is_main(frame) && error_code != Errorcode::from(sys::cef_errorcode_t::ERR_ABORTED) {
+            if !is_popup(&browser) && is_main(frame) && error_code != Errorcode::from(sys::cef_errorcode_t::ERR_ABORTED) {
                 post_later(Cmd::Reload, Duration::from_secs(10));
             }
         }
@@ -161,12 +254,19 @@ wrap_load_handler! {
 wrap_request_handler! {
     struct Requests;
     impl RequestHandler {
-        fn on_before_browse(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, user_gesture: c_int, _is_redirect: c_int) -> c_int {
+        fn on_before_browse(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, request: Option<&mut Request>, user_gesture: c_int, _is_redirect: c_int) -> c_int {
             let url = request.map(|r| CefString::from(&r.url()).to_string()).unwrap_or_default();
             if !is_main(frame) || util::is_home(&url, &util::home_url()) {
                 return 0;
             }
-            if user_gesture != 0 { links::open(&url); }
+            if is_popup(&browser) {
+                if url.starts_with("about:blank") { return 0; }
+                // A link that was opened in an empty window first.
+                links::open(&url);
+                if let Some(w) = window_of(browser) { w.close(); }
+            } else if user_gesture != 0 {
+                links::open(&url);
+            }
             1
         }
         fn on_open_urlfrom_tab(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, target_url: Option<&CefString>, _target_disposition: WindowOpenDisposition, user_gesture: c_int) -> c_int {
@@ -184,15 +284,40 @@ wrap_request_handler! {
 wrap_life_span_handler! {
     struct LifeSpan;
     impl LifeSpanHandler {
-        fn on_before_popup(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _popup_id: c_int, target_url: Option<&CefString>, _target_frame_name: Option<&CefString>, _target_disposition: WindowOpenDisposition, user_gesture: c_int, _popup_features: Option<&PopupFeatures>, _window_info: Option<&mut WindowInfo>, _client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>, _extra_info: Option<&mut Option<DictionaryValue>>, _no_javascript_access: Option<&mut c_int>) -> c_int { if user_gesture != 0 { links::open(&text(target_url)); }
+        fn on_before_popup(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _popup_id: c_int, target_url: Option<&CefString>, _target_frame_name: Option<&CefString>, target_disposition: WindowOpenDisposition, user_gesture: c_int, popup_features: Option<&PopupFeatures>, _window_info: Option<&mut WindowInfo>, _client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>, _extra_info: Option<&mut Option<DictionaryValue>>, _no_javascript_access: Option<&mut c_int>) -> c_int {
+            use sys::cef_window_open_disposition_t::*;
+            let url = text(target_url);
+            let wants_window = matches!(target_disposition.into(), CEF_WOD_NEW_POPUP | CEF_WOD_NEW_PICTURE_IN_PICTURE);
+            if util::is_own_popup(&url, &util::home_url(), wants_window) {
+                let area = popup_features.map(|f| Area { x: f.x, y: f.y, width: f.width, height: f.height });
+                UI.with(|u| u.popup_area.set(area.filter(|a| a.width > 0 && a.height > 0)));
+                return 0;
+            }
+            if user_gesture != 0 { links::open(&url); }
             1
         }
         fn on_after_created(&self, browser: Option<&mut Browser>) {
-            UI.with(|u| *u.browser.borrow_mut() = browser.cloned());
+            UI.with(|u| u.open_browsers.set(u.open_browsers.get() + 1));
+            if !is_popup(&browser) {
+                UI.with(|u| *u.browser.borrow_mut() = browser.cloned());
+            } else if let Some(b) = browser {
+                post_later(Cmd::CallWindowShown(b.identifier()), Duration::from_millis(200));
+            }
         }
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            UI.with(|u| *u.browser.borrow_mut() = None);
-            quit_message_loop();
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            let left = UI.with(|u| {
+                u.open_browsers.set(u.open_browsers.get().saturating_sub(1));
+                u.open_browsers.get()
+            });
+            if !is_popup(&browser) {
+                // The app is quitting; call windows go with it.
+                let popups = UI.with(|u| {
+                    *u.browser.borrow_mut() = None;
+                    u.popups.borrow().clone()
+                });
+                for w in popups { w.close(); }
+            }
+            if left == 0 { quit_message_loop(); }
         }
     }
 }
@@ -271,7 +396,7 @@ wrap_keyboard_handler! {
     impl KeyboardHandler {
         /// Chromium runs its own accelerators before the command handler sees them,
         /// so browser shortcuts are stopped here.
-        fn on_pre_key_event(&self, _browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os_event: Option<&mut sys::XEvent>, _is_keyboard_shortcut: Option<&mut c_int>) -> c_int {
+        fn on_pre_key_event(&self, browser: Option<&mut Browser>, event: Option<&KeyEvent>, _os_event: Option<&mut sys::XEvent>, _is_keyboard_shortcut: Option<&mut c_int>) -> c_int {
             let Some(e) = event else { return 0 };
             // Typed characters carry a character code, not a key code: 't' equals F5, '{' equals F12.
             if e.type_ == KeyEventType::from(sys::cef_key_event_type_t::KEYEVENT_CHAR) { return 0; }
@@ -285,7 +410,7 @@ wrap_keyboard_handler! {
             if !util::is_browser_shortcut(key) { return 0; }
             let down = e.type_ == KeyEventType::from(sys::cef_key_event_type_t::KEYEVENT_RAWKEYDOWN);
             if down && key.code == 'W' as i32
-                && let Some(w) = UI.with(|u| u.window.borrow().clone()) { w.close(); }
+                && let Some(w) = window_of(browser) { w.close(); }
             1
         }
     }
@@ -295,7 +420,7 @@ wrap_client! {
     struct AppClient;
     impl Client {
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(ContextMenu::new()) }
-        fn display_handler(&self) -> Option<DisplayHandler> { Some(Display::new()) }
+        fn display_handler(&self) -> Option<DisplayHandler> { Some(PageDisplay::new()) }
         fn download_handler(&self) -> Option<DownloadHandler> { Some(Downloads::new()) }
         fn keyboard_handler(&self) -> Option<KeyboardHandler> { Some(Keyboard::new()) }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(LifeSpan::new()) }
@@ -318,7 +443,6 @@ fn returned_string(s: &str) -> CefString {
 wrap_window_delegate! {
     struct WinDelegate { view: RefCell<Option<BrowserView>> }
     impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size { Size { width: 1200, height: 800 } }
         fn minimum_size(&self, _view: Option<&mut View>) -> Size { Size { width: 480, height: 400 } }
     }
     impl PanelDelegate {}
@@ -335,9 +459,22 @@ wrap_window_delegate! {
                 w.set_window_app_icon(Some(&mut icon));
             }
             UI.with(|u| *u.window.borrow_mut() = Some(w.clone()));
-            if !start_minimized() { w.show(); }
+            if !start_minimized() { show(w); }
             tray::start();
             notify::start();
+        }
+        fn initial_bounds(&self, _window: Option<&mut Window>) -> Rect {
+            let p = first_placement();
+            UI.with(|u| u.placement.set(Some(p)));
+            let Area { x, y, width, height } = p.area;
+            Rect { x, y, width, height }
+        }
+        fn initial_show_state(&self, _window: Option<&mut Window>) -> ShowState {
+            if UI.with(|u| u.placement.get()).is_some_and(|p| p.maximized) { ShowState::MAXIMIZED } else { ShowState::NORMAL }
+        }
+        fn on_window_bounds_changed(&self, _window: Option<&mut Window>, _new_bounds: Option<&Rect>) {
+            // Fires many times during a drag, and before the maximized state is known.
+            if !UI.with(|u| u.remember_queued.replace(true)) { post_later(Cmd::Remember, Duration::from_millis(100)); }
         }
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
             UI.with(|u| *u.window.borrow_mut() = None);
@@ -350,20 +487,101 @@ wrap_window_delegate! {
         fn can_close(&self, window: Option<&mut Window>) -> c_int {
             let quitting = UI.with(|u| u.quitting.get());
             if !quitting && tray::online() && config::close_to_tray() {
-                if let Some(w) = window { w.hide(); }
+                if let Some(w) = window { hide(w); }
                 return 0;
             }
+            if let Some(w) = window { remember(w); }
             let browser = self.view.borrow().as_ref().and_then(|v| v.browser());
             browser.and_then(|b| b.host()).map_or(1, |h| h.try_close_browser())
         }
         fn linux_window_properties(&self, _window: Option<&mut Window>, properties: Option<&mut LinuxWindowProperties>) -> c_int {
-            let Some(p) = properties else { return 0 };
-            p.wayland_app_id = returned_string(config::APP_ID);
-            p.wm_class_class = returned_string(config::APP_ID);
-            p.wm_class_name = returned_string("whatsapp");
-            1
+            name_window(properties)
         }
     }
+}
+
+/// Height of the strip at the top of a call window that moves it.
+const DRAG_HEIGHT: i32 = 32;
+
+// A call window: no title bar, not in the taskbar, above other windows because
+// without a taskbar entry it could not be found behind them.
+wrap_window_delegate! {
+    struct CallWindow { view: RefCell<Option<BrowserView>>, area: Area }
+    impl ViewDelegate {
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size { Size { width: 200, height: 150 } }
+    }
+    impl PanelDelegate {}
+    impl WindowDelegate {
+        fn on_window_created(&self, window: Option<&mut Window>) {
+            let Some(w) = window else { return };
+            if let Some(v) = self.view.borrow().as_ref() {
+                w.add_child_view(Some(&mut View::from(v)));
+            }
+            w.set_title(Some(&CefString::from("WhatsApp call")));
+            set_drag_strip(w, self.area.width);
+            UI.with(|u| u.popups.borrow_mut().push(w.clone()));
+            x11::hide_from_taskbar(w.window_handle() as u32, false);
+            w.show();
+        }
+        fn on_window_bounds_changed(&self, window: Option<&mut Window>, new_bounds: Option<&Rect>) {
+            if let (Some(w), Some(b)) = (window, new_bounds) { set_drag_strip(w, b.width); }
+        }
+        fn on_window_destroyed(&self, window: Option<&mut Window>) {
+            if let Some(w) = window {
+                UI.with(|u| u.popups.borrow_mut().retain(|p| p.is_same(Some(&mut View::from(&*w))) == 0));
+            }
+            *self.view.borrow_mut() = None;
+        }
+        fn initial_bounds(&self, _window: Option<&mut Window>) -> Rect {
+            let Area { x, y, width, height } = self.area;
+            Rect { x, y, width, height }
+        }
+        fn is_frameless(&self, _window: Option<&mut Window>) -> c_int { 1 }
+        fn can_resize(&self, _window: Option<&mut Window>) -> c_int { 1 }
+        fn can_close(&self, _window: Option<&mut Window>) -> c_int {
+            let browser = self.view.borrow().as_ref().and_then(|v| v.browser());
+            browser.and_then(|b| b.host()).map_or(1, |h| h.try_close_browser())
+        }
+        fn linux_window_properties(&self, _window: Option<&mut Window>, properties: Option<&mut LinuxWindowProperties>) -> c_int {
+            name_window(properties)
+        }
+    }
+}
+
+/// The window manager only takes these requests for a window it already shows. Also
+/// covers picture-in-picture call windows, which the engine creates itself.
+fn finish_call_window(id: c_int) {
+    let Some(mut b) = browser_host_get_browser_by_identifier(id) else {
+        return;
+    };
+    let window = window_of(Some(&mut b));
+    if let Some(w) = &window {
+        w.set_always_on_top(1);
+        set_drag_strip(w, w.bounds().width);
+    }
+    let handle = window
+        .map(|w| w.window_handle())
+        .or_else(|| b.host().map(|h| h.window_handle()));
+    x11::hide_from_taskbar(handle.unwrap_or_default() as u32, true);
+}
+
+/// The middle half of the top edge; WhatsApp keeps its buttons in the corners.
+fn set_drag_strip(w: &Window, width: i32) {
+    let bounds = Rect {
+        x: width / 4,
+        y: 0,
+        width: width / 2,
+        height: DRAG_HEIGHT,
+    };
+    w.set_draggable_regions(Some(&[DraggableRegion { bounds, draggable: 1 }]));
+}
+
+fn name_window(properties: Option<&mut LinuxWindowProperties>) -> c_int {
+    let Some(p) = properties else { return 0 };
+    p.wayland_app_id = returned_string(config::APP_ID);
+    p.wm_class_class = returned_string(config::APP_ID);
+    p.wm_class_name = returned_string("whatsapp");
+    1
 }
 
 wrap_browser_view_delegate! {
@@ -371,6 +589,17 @@ wrap_browser_view_delegate! {
     impl ViewDelegate {}
     impl BrowserViewDelegate {
         fn chrome_toolbar_type(&self, _browser_view: Option<&mut BrowserView>) -> ChromeToolbarType { self.toolbar }
+        fn delegate_for_popup_browser_view(&self, _browser_view: Option<&mut BrowserView>, _settings: Option<&BrowserSettings>, _client: Option<&mut Client>, _is_devtools: c_int) -> Option<BrowserViewDelegate> {
+            Some(ViewStyle::new(self.toolbar))
+        }
+        fn on_popup_browser_view_created(&self, _browser_view: Option<&mut BrowserView>, popup_browser_view: Option<&mut BrowserView>, _is_devtools: c_int) -> c_int {
+            let area = UI.with(|u| u.popup_area.take()).unwrap_or(Area { x: 200, y: 200, width: 640, height: 544 });
+            window_create_top_level(Some(&mut CallWindow::new(RefCell::new(popup_browser_view.cloned()), area)));
+            1
+        }
+        fn use_frameless_window_for_picture_in_picture(&self, _browser_view: Option<&mut BrowserView>) -> c_int { 1 }
+        fn allow_move_for_picture_in_picture(&self, _browser_view: Option<&mut BrowserView>) -> c_int { 1 }
+        fn allow_picture_in_picture_without_user_activation(&self, _browser_view: Option<&mut BrowserView>) -> c_int { 1 }
     }
 }
 
@@ -390,6 +619,8 @@ fn configure_profile(home: &str) {
         CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA,
         CEF_CONTENT_SETTING_TYPE_PERSISTENT_STORAGE,
         CEF_CONTENT_SETTING_TYPE_AUTOPLAY,
+        CEF_CONTENT_SETTING_TYPE_POPUPS,
+        CEF_CONTENT_SETTING_TYPE_AUTO_PICTURE_IN_PICTURE,
         CEF_CONTENT_SETTING_TYPE_AUTOMATIC_DOWNLOADS,
         CEF_CONTENT_SETTING_TYPE_CLIPBOARD_READ_WRITE,
     ] {

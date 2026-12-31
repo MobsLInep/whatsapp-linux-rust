@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 - 2026-12-31
+
+- The window opens where it was last time, with the same size and maximized state. The first
+  start is centered.
+- The separate window for voice and video calls opens. It has no title bar, stays on top and
+  is not in the taskbar. Drag the middle of its top edge to move it.
+- Closing a call window no longer affects the main one.
+
 ## 0.3.0 - 2026-12-23
 
 - GIFs, videos and video status updates play, and GIFs can be sent: the web engine is now

@@ -4,10 +4,12 @@
 //! icon, desktop notifications and autostart. No script is run in the page.
 mod browser;
 mod config;
+mod geometry;
 mod links;
 mod notify;
 mod tray;
 mod util;
+mod x11;
 
 fn main() {
     if std::env::args().any(|a| a == "--version") {

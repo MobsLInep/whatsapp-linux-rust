@@ -18,6 +18,11 @@ fn config_file() -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config").join("whatsapp/config")
 }
 
+/// Position and size of the main window.
+pub fn window_file() -> PathBuf {
+    xdg("XDG_STATE_HOME", ".local/state").join("whatsapp/window")
+}
+
 fn autostart_file() -> PathBuf {
     xdg("XDG_CONFIG_HOME", ".config").join(format!("autostart/{APP_ID}.desktop"))
 }

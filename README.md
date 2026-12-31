@@ -15,6 +15,8 @@ A small Linux desktop app for [WhatsApp Web](https://web.whatsapp.com), written 
 - **Start at login**, minimized to the tray (off by default, in the tray menu).
 - **One window**: starting the app again brings up the running one.
 - **Right-click menus**: spelling suggestions, copy or save a photo, open a link in your browser or in a private window.
+- **Call windows** without a title bar that stay on top and out of the taskbar. Drag the middle of the top edge to move one.
+- **Remembers its window**: position, size and maximized state.
 - **Drag and drop** files into a chat.
 - **Stays logged in**, and never clears WhatsApp's saved messages and media by itself.
 - No permission pop-ups: WhatsApp Web may use the camera, microphone and notifications. No other site can. Screen sharing still asks which screen to share.
@@ -51,6 +53,7 @@ GNOME has no tray of its own; Fedora and Arch users need the *AppIndicator* exte
 |---|---|
 | Session, messages and media | `~/.local/share/whatsapp` |
 | Settings | `~/.config/whatsapp/config` |
+| Window position | `~/.local/state/whatsapp/window` |
 
 ## How it works
 
@@ -60,6 +63,8 @@ The Rust program embeds the Chromium engine through [CEF](https://github.com/tau
 |---|---|
 | `src/browser.rs` | Window, navigation rules, permissions, downloads |
 | `src/notify.rs` | Notification look and click handling |
+| `src/geometry.rs` | Window position and size |
+| `src/x11.rs` | Keeps call windows out of the taskbar |
 | `src/links.rs` | Opening links, private windows |
 | `src/tray.rs` | Tray icon and menu |
 | `src/config.rs` | Settings, folders, start at login |
@@ -76,7 +81,8 @@ H.264 and AAC are covered by patents in some countries. If you distribute this a
 - WhatsApp itself logs out linked devices when the phone has been offline for about 14 days. No desktop app can prevent that.
 - The spelling dictionary is downloaded once from Google. Other Google services built into the engine are blocked.
 - The login is protected by your user account, not by the desktop keyring. Anyone who can read your files can use it.
-- Calls have not been tested yet.
+- On Wayland, windows cannot choose their position, and call windows may show in the taskbar.
+- WhatsApp's picture-in-picture call view moves with Alt+drag only.
 - Raising the window from a notification needs `dbus-daemon`. With `dbus-broker` (Fedora, Arch) the chat opens but the window stays in the tray.
 - Tested on Linux Mint 22.3 with XFCE on X11.
 

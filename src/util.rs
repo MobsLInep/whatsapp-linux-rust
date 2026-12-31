@@ -21,6 +21,15 @@ pub fn is_home(url: &str, home: &str) -> bool {
     !o.is_empty() && o.eq_ignore_ascii_case(origin(home))
 }
 
+/// Windows WhatsApp Web may open itself: its call window, which is a page of its own
+/// or an empty one that it fills in. Anything else opens in the browser.
+pub fn is_own_popup(url: &str, home: &str, wants_window: bool) -> bool {
+    if is_home(url, home) {
+        return wants_window || url[origin(url).len()..].starts_with("/call/");
+    }
+    wants_window && (url.is_empty() || url.starts_with("about:blank"))
+}
+
 /// Links the app may hand to the default browser. Everything else is dropped.
 pub fn is_external_link(url: &str) -> bool {
     let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
@@ -126,6 +135,20 @@ mod tests {
         ] {
             assert!(!is_home(bad, HOME_URL), "{bad}");
         }
+    }
+
+    #[test]
+    fn popups() {
+        let own = |url, window| is_own_popup(url, HOME_URL, window);
+        assert!(own("https://web.whatsapp.com/call/popout", true));
+        assert!(own("https://web.whatsapp.com/call/popout?x=1", false));
+        assert!(own("https://web.whatsapp.com/web.whatsapp.com", true));
+        assert!(own("about:blank", true));
+        assert!(own("", true));
+        assert!(!own("about:blank", false));
+        assert!(!own("https://web.whatsapp.com/", false));
+        assert!(!own("https://example.com/call/popout", true));
+        assert!(!own("https://web.whatsapp.com.evil.test/call/popout", true));
     }
 
     #[test]
